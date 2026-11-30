@@ -7,6 +7,7 @@ import qrcode
 import math
 import os
 import secrets
+import hmac
 import socket
 import threading
 import time
@@ -24,6 +25,13 @@ MAX_BODY_BYTES = 32_000
 MAX_CONTESTANTS = 12
 ANSWER_SECONDS = 90
 VOTING_SECONDS = 20
+# Set GAME_PASSWORD as a secret environment variable in Render.
+GAME_PASSWORD = os.environ.get("GAME_PASSWORD", "econfinal")
+TIEBREAKER = {"topic": "Final Tiebreaker", "prompt": "The U.S. economy enters a recession, and unemployment begins to rise. Explain two different actions the government or Federal Reserve could take to stimulate the economy and how each action would help.", "note": "Consider valid expansionary fiscal or monetary policy explanations, economic accuracy and the private audience vote. You alone choose one winner."}
+
+def password_ok(data):
+    return isinstance(data.get("password"), str) and hmac.compare_digest(data["password"], GAME_PASSWORD)
+
 
 
 def sample_questions():
@@ -105,6 +113,8 @@ def room_and_actor(data):
     for contestant in room['contestants']:
         if contestant['token'] == token:
             return room, 'contestant', contestant
+    if token in room['presenters']:
+        return room, 'presentation', None
     if token in room['audience']:
         return room, 'audience', None
     err('Your session is no longer valid. Join the room again.', 403)
@@ -177,9 +187,9 @@ def public_pair(room, pairing):
 
 def state_for(room, role, contestant, token):
     phase = room['phase']
-    question = room['questions'][room['index']]
+    question = TIEBREAKER if room.get('tiebreak') else room['questions'][room['index']]
     seat = current_seat(room, contestant)
-    anonymous = phase in ('answering', 'voting')
+    anonymous = phase in ('answering', 'voting') or (room.get('tiebreak') and phase in ('grading', 'decision'))
     players = {}
     for s in ('A', 'B'):
         player = contestant_by_id(room, room['active'][s]) if room['active'][s] else None
@@ -196,10 +206,10 @@ def state_for(room, role, contestant, token):
                           'turns': p['turns'], 'is_me': contestant is not None and contestant['id'] == p['id'],
                           'active_seat': None if anonymous else current_seat(room, p)})
     result = {
-        'room': room['code'], 'version': room['version'], 'phase': phase,
+        'room': room['code'], 'version': room['version'], 'phase': phase, 'tiebreak': room.get('tiebreak', False), 'champion': room.get('champion'),
         'server_time': time.time(), 'ends_at': room.get('ends_at'),
         'role': role, 'seat': seat,
-        'name': 'Host' if role == 'host' else (contestant['name'] if contestant else room['audience'][token]['name']),
+        'name': 'Host' if role == 'host' else (contestant['name'] if contestant else ('Presentation' if role == 'presentation' else room['audience'][token]['name'])),
         'round': room['index'] + 1, 'rounds': len(room['questions']),
         'topic': question['topic'], 'prompt': question['prompt'],
         'players': players, 'contestants': standings,
@@ -212,20 +222,27 @@ def state_for(room, role, contestant, token):
     }
     if role == 'host':
         result['questions'] = room['questions']
-        result['host_note'] = question['note'] if phase in ('grading', 'results', 'ended') else ''
+        result['host_note'] = question['note'] if phase in ('grading', 'decision', 'results', 'ended') else ''
+        if room.get('tiebreak'):
+            result['private_pair'] = public_pair(room, room['active'])
     if role == 'contestant':
         result['own_answer'] = room['answers'][seat] if seat else None
     if role == 'audience' or (role == 'contestant' and not seat):
         result['my_vote'] = room['votes'].get(token)
-    if phase in ('voting', 'grading', 'results', 'ended'):
+    if phase in ('voting', 'grading', 'decision', 'results', 'ended'):
         result['answers'] = room['answers']
-    if phase in ('grading', 'results', 'ended'):
+    if phase in ('grading', 'decision', 'results', 'ended') and (not room.get('tiebreak') or role == 'host'):
         counts = {s: sum(1 for value in room['votes'].values() if value == s) for s in ('A','B')}
         total = len(room['votes'])
         result['vote_counts'] = counts
         result['vote_percent'] = {s: round(counts[s] * 100 / total) if total else 0 for s in ('A','B')}
     if phase in ('results', 'ended'):
         result['round_result'] = room['round_result']
+    if room.get('tiebreak') and phase in ('grading', 'decision') and role != 'host':
+        result['players'] = {s: dict(result['players'][s], name=f'Answer {s}', score=None) for s in ('A','B')}
+    if role == 'presentation' and room.get('tiebreak') and phase != 'ended':
+        result.pop('history', None)
+        result['contestants'] = []
     if phase == 'results' and room['index'] + 1 < len(room['schedule']):
         result['next_pair'] = public_pair(room, room['schedule'][room['index']+1])
     return result
@@ -234,13 +251,14 @@ def state_for(room, role, contestant, token):
 def route(data, action):
     with LOCK:
         if action == 'create':
+            if not password_ok(data): err('Incorrect access password.', 403)
             code = room_id()
             token = rand_token()
             room = {'code': code, 'host_token': token, 'phase': 'lobby', 'index': 0,
                     'questions': validate_questions(sample_questions()),
-                    'contestants': [], 'audience': {}, 'schedule': [], 'active': {'A': None, 'B': None},
+                    'contestants': [], 'audience': {}, 'presenters': {}, 'schedule': [], 'active': {'A': None, 'B': None},
                     'answers': {'A': None, 'B': None}, 'votes': {},
-                    'round_result': None, 'history': [], 'version': 1, 'created': time.time(), 'ends_at': None}
+                    'round_result': None, 'history': [], 'version': 1, 'created': time.time(), 'ends_at': None, 'tiebreak': False, 'champion': None}
             ROOMS[code] = room
             return {'room': code, 'token': token, 'role': 'host'}
         if action == 'join':
@@ -249,12 +267,16 @@ def route(data, action):
             if not room:
                 err('No game found with that code.', 404)
             role = data.get('role')
-            if role not in ('audience', 'contestant'):
-                err('Choose Contestant or Audience.')
-            name = check_text(data.get('name'), 28, 'Name')
+            if role not in ('audience', 'contestant', 'presentation'):
+                err('Choose Contestant, Audience, or Presentation.')
+            if role != 'audience' and not password_ok(data):
+                err('Incorrect access password.', 403)
+            name = 'Presentation' if role == 'presentation' else check_text(data.get('name'), 28, 'Name')
             token = rand_token()
             if role == 'audience':
                 room['audience'][token] = {'name': name}
+            elif role == 'presentation':
+                room['presenters'][token] = {'name': name}
             else:
                 if room['phase'] != 'lobby':
                     err('The game has already started. You can still join as audience.')
@@ -270,7 +292,7 @@ def route(data, action):
         room, role, contestant = room_and_actor(data)
         seat = current_seat(room, contestant)
         if room['phase'] == 'voting' and room.get('ends_at') and time.time() >= room['ends_at']:
-            room['phase'] = 'grading'
+            room['phase'] = 'decision' if room.get('tiebreak') else 'grading'
             room['ends_at'] = None
             bump(room)
         if action == 'state':
@@ -354,7 +376,7 @@ def route(data, action):
             require_host(role)
             if room['phase'] != 'voting':
                 err('Voting is not open.')
-            room['phase'] = 'grading'
+            room['phase'] = 'decision' if room.get('tiebreak') else 'grading'
             room['ends_at'] = None
             bump(room)
         elif action == 'publish':
@@ -362,25 +384,53 @@ def route(data, action):
             if room['phase'] != 'grading':
                 err('Close voting before assigning scores.')
             grades = data.get('grades')
-            if not isinstance(grades, dict) or any(type(grades.get(s)) is not int or grades[s] not in (0,250,500) for s in ('A','B')):
-                err('Grade both answers: 0, 250, or 500 points.')
+            if not isinstance(grades, dict) or any(type(grades.get(s)) is not int or grades[s] not in (0,150,300) for s in ('A','B')):
+                err('Grade both answers: 0, 150, or 300 points.')
             counts = {s: sum(1 for v in room['votes'].values() if v == s) for s in ('A','B')}
             total = len(room['votes'])
+            # Split a single pool of up to 100 voting points per round.
+            # Complementary integer allocation guarantees exactly 100 when votes exist.
+            vote_points = {'A': (100 * counts['A'] // total) if total else 0}
+            vote_points['B'] = (100 - vote_points['A']) if total else 0
             scores = {}
             for s in ('A','B'):
                 player = contestant_by_id(room, room['active'][s])
-                vote_score = 100 * counts[s]
+                vote_score = vote_points[s]
                 total_round = vote_score + grades[s]
                 player['score'] += total_round
                 player['turns'] += 1
                 scores[s] = {'name': player['name'], 'votes': counts[s],
-                             'percent': round(100*counts[s]/total) if total else 0,
+                             'percent': vote_points[s],
                              'vote_points': vote_score, 'accuracy_points': grades[s],
                              'round_total': total_round, 'total': player['score']}
             room['round_result'] = scores
             room['history'].append({'round': room['index'] + 1,
                                     'prompt': room['questions'][room['index']]['prompt'], 'score': scores})
             room['phase'] = 'results'
+            room['ends_at'] = None
+            bump(room)
+        elif action == 'start_tiebreak':
+            require_host(role)
+            if room['phase'] != 'ended' or room.get('tiebreak'):
+                err('Finish the regular game first.')
+            top = max((c['score'] for c in room['contestants']), default=0)
+            tied = [c for c in room['contestants'] if c['score'] == top]
+            if len(tied) != 2:
+                err('A tiebreaker requires exactly two players tied for first.')
+            room['tiebreak'] = True
+            room['champion'] = None
+            room['schedule'].append({'A': tied[0]['id'], 'B': tied[1]['id']})
+            room['index'] = len(room['schedule']) - 1
+            new_round(room)
+        elif action == 'choose_champion':
+            require_host(role)
+            if not room.get('tiebreak') or room['phase'] != 'decision':
+                err('The final votes must close before selecting a champion.')
+            choice = data.get('choice')
+            if choice not in ('A', 'B'): err('Pick exactly one champion.')
+            winner = contestant_by_id(room, room['active'][choice])
+            room['champion'] = {'id': winner['id'], 'name': winner['name'], 'seat': choice}
+            room['phase'] = 'ended'
             room['ends_at'] = None
             bump(room)
         elif action == 'skip_round':
@@ -411,6 +461,8 @@ def route(data, action):
             if room['phase'] not in ('lobby', 'results', 'ended'):
                 err('Finish the round before restarting the game.')
             room['phase'] = 'lobby'
+            room['tiebreak'] = False
+            room['champion'] = None
             room['ends_at'] = None
             room['index'] = 0
             room['active'] = {'A': None, 'B': None}
