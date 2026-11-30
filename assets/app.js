@@ -2,7 +2,7 @@
 (() => {
   const app = document.querySelector('#app');
   const toastNode = document.querySelector('#toast');
-  const KEY = 'economics-showdown-session-v2';
+  const KEY = 'economics-showdown-session-v7';
   let session = null;
   let atHome = false;
   let state = null;
@@ -12,6 +12,8 @@
   let editorDraft = [];
   let answerDraft = '';
   let grades = { A: null, B: null };
+  let championChoice = '';
+  let createPassword = '';
   let toastTimer;
   let serverOffsetMs = 0;
   const qs = new URLSearchParams(location.search).get('room') || '';
@@ -79,7 +81,7 @@
   const brand = `<span class="brand-mark" aria-hidden="true">ϟ</span><span class="brand-long">ECONOMICS </span>SHOWDOWN`;
   function topbar(s) {
     if (!s) return `<header class="topbar"><div class="brand">${brand}</div><div class="topright"><span class="tag">ROTATING PLAYERS EDITION</span></div></header>`;
-    const label = s.role === 'host' ? '🎙 HOST' : s.role === 'audience' ? '🗳 AUDIENCE' : s.seat ? `🎮 NOW PLAYING ${s.seat}` : '🎮 CONTESTANT';
+    const label = s.role === 'host' ? '🎙 HOST' : s.role === 'presentation' ? '📺 PRESENTATION' : s.role === 'audience' ? '🗳 AUDIENCE' : s.seat ? `🎮 NOW PLAYING ${s.seat}` : '🎮 CONTESTANT';
     return `<header class="topbar"><div class="brand">${brand}</div><div class="topright"><span class="tag">ROOM <span class="room-badge">${h(s.room)}</span></span><span class="tag">${label}</span>${s.role === 'host' ? '<button class="link-button" data-action="go-home">← Back to Home</button>' : ''}<button class="link-button" data-action="leave">Leave this device</button></div></header>`;
   }
   function intro() {
@@ -88,12 +90,12 @@
       <div class="eyebrow">THE CLASSROOM GAME SHOW</div>
       <h1 class="hero-title">THINK FAST.<br><span class="gradient">WIN VOTES.</span><br>KNOW ECON.</h1>
       <p class="hero-sub">Everyone joins first. Two contestants answer each question, the others vote, and new players rotate in every round.</p>
-      <div class="hero-metrics"><div class="metric"><strong>2</strong>answer per round</div><div class="metric"><strong>12</strong>contestant spots</div><div class="metric"><strong>+500</strong>accuracy bonus</div></div>
+      <div class="hero-metrics"><div class="metric"><strong>2</strong>answer per round</div><div class="metric"><strong>12</strong>contestant spots</div><div class="metric"><strong>+300</strong>accuracy bonus</div></div>
     </section><section class="panel welcome-panel"><h2 class="panel-head">Ready to play?</h2><p class="subtle small">Host a new game or enter your classroom room code.</p>
-      ${session && session.role === 'host' ? '<button class="btn btn-outline btn-full" data-action="resume-host">↩ Resume your hosted game</button>' : ''}<button class="btn btn-primary btn-full" data-action="create">⚡ Create a new game · Host</button>
+      ${session && session.role === 'host' ? '<button class="btn btn-outline btn-full" data-action="resume-host">↩ Resume your hosted game</button>' : ''}<label for="hostPassword">Host password</label><input id="hostPassword" class="field" type="password" autocomplete="off" placeholder="Host access password"><button class="btn btn-primary btn-full inner-space" data-action="create">⚡ Create a new game · Host</button>
       <div class="divider">OR JOIN AN EXISTING GAME</div>
       <form id="joinForm"><div class="form-row"><div><label for="roomInput">Room code</label><input id="roomInput" class="field" required maxlength="8" autocapitalize="characters" autocomplete="off" placeholder="ABCDE" value="${h(roomFromUrl)}"></div><div><label for="nameInput">Your name</label><input id="nameInput" class="field" required maxlength="28" placeholder="Your nickname" autocomplete="off"></div></div>
-      <div class="form-group"><label>Join as</label><div class="role-chooser"><label class="role-choice"><input type="radio" name="role" value="contestant" checked>🎮 Contestant<br><span class="subtle small">Take turns answering and vote when waiting</span></label><label class="role-choice"><input type="radio" name="role" value="audience">🗳 Audience<br><span class="subtle small">Vote every round, no competing</span></label></div></div>
+      <div class="form-group"><label for="joinPassword">Access password (not needed for audience)</label><input id="joinPassword" type="password" class="field" autocomplete="off" placeholder="Contestant / presentation password"></div><div class="form-group"><label>Join as</label><div class="role-chooser"><label class="role-choice"><input type="radio" name="role" value="contestant" checked>🎮 Contestant<br><span class="subtle small">Take turns answering and vote when waiting</span></label><label class="role-choice"><input type="radio" name="role" value="audience">🗳 Audience<br><span class="subtle small">Vote every round, no competing</span></label><label class="role-choice"><input type="radio" name="role" value="presentation">📺 Presentation<br><span class="subtle small">Projector-only, no host controls</span></label></div></div>
       <button class="btn btn-pink btn-full inner-space" type="submit">Join game →</button>
       </form><p class="footer-note">All contestants stay joined across rounds. No accounts needed.</p></section></main>`;
   }
@@ -112,7 +114,7 @@
     }
   }
   function phaseHead(s) {
-    const names = {lobby:'WAITING ROOM',answering:'ANSWER TIME',voting:'AUDIENCE VOTING',grading:'HOST JUDGING',results:'ROUND RESULTS',ended:'GAME OVER'};
+    const names = {lobby:'WAITING ROOM',answering:'ANSWER TIME',voting:'AUDIENCE VOTING',grading:'HOST JUDGING',decision:'FINAL RESULTS',results:'ROUND RESULTS',ended:'GAME OVER'};
     return `<div class="game-kicker"><span class="tag is-live">● ${names[s.phase] || 'LIVE'}</span><span class="tag">ROUND ${s.round} / ${s.rounds}</span><span class="tag">${h(s.topic)}</span>${timerBadge(s)}</div>`;
   }
   function scoreboard(s) {
@@ -138,10 +140,11 @@
   }
   function lobby(s) {
     const people = s.contestants.map(p => `<div class="seat-panel"><div><div class="p-name">🎮 ${h(p.name)} ${p.is_me ? '(you)' : ''}</div></div>${s.role === 'host' ? `<button data-action="remove-contestant" data-player-id="${h(p.id)}" class="btn btn-outline btn-sm">Remove</button>` : '<span class="tag">READY</span>'}</div>`).join('') || '<p class="subtle">Waiting for contestants to join…</p>';
-    if (s.role !== 'host') {
+    if (s.role !== 'host' && s.role !== 'presentation') {
       const me = s.role === 'audience' ? 'You joined the audience.' : `You're in, ${h(s.name)}!`;
       return `${phaseHead(s)}<section class="panel waiting"><div class="wait-icon">🎟️</div><span class="tag is-live">YOU'RE IN</span><h2>${me}</h2><p>${s.role === 'contestant' ? 'You will automatically be selected for rounds, and can vote on other rounds.' : 'You can vote on every question.'} Keep this page open.</p><div class="code-large">${h(s.room)}</div><p>${s.contestant_count} contestants ready · ${s.audience_count} audience members</p></section><section class="panel inner-space"><h2 class="section-head">Contestants joining</h2><div class="contestant-list">${people}</div></section>`;
     }
+    if (s.role === 'presentation') return `${phaseHead(s)}<section class="panel waiting"><h1 class="hero-title">ECONOMICS <span class="gradient">SHOWDOWN</span></h1><p class="subtle">Scan the code or enter the room code to join.</p><div class="code-large">${h(s.room)}</div>${invite(s)}<p class="subtle">${s.contestant_count} contestants ready · Waiting for the game to begin.</p></section>`;
     const need = Math.ceil(s.contestant_count/2);
     const enoughQuestions = s.rounds >= need;
     return `${phaseHead(s)}<div class="game-title">Everyone joins. Everybody gets a turn.</div>
@@ -185,7 +188,7 @@
     const canVote = s.role === 'audience' || (s.role === 'contestant' && !s.seat);
     return `${common}${answerCards(s, canVote)}
       <section class="panel inner-space"><div class="upper-actions"><div><h2 class="section-head">${canVote ? s.my_vote ? 'Thanks for voting!' : 'Who gave the better answer?' : s.seat ? 'You answered — sit this vote out.' : 'The audience decides.'}</h2>
-      <p class="subtle small">${canVote ? s.my_vote ? `You voted for Answer ${s.my_vote}. Votes can't be changed.` : 'Tap Answer A or Answer B above. You get one vote.' : 'Only non-answering contestants and audience members can vote.'}</p></div><span class="tag is-live">🗳 ${fmt(s.votes_cast)} VOTES CAST</span></div>
+      <p class="subtle small">${canVote ? s.my_vote ? `You voted for Answer ${s.my_vote}. Votes can't be changed.` : 'Tap Answer A or Answer B above. You get one vote.' : 'Only non-answering contestants and audience members can vote.'}</p></div>${s.role === 'presentation' && s.tiebreak ? '' : `<span class="tag is-live">🗳 ${fmt(s.votes_cast)} VOTES CAST</span>`}</div>
       ${s.role === 'host' ? `<div class="toolbar"><button class="btn btn-pink" data-action="close">Close voting & grade answers →</button><button class="btn btn-outline btn-sm" data-action="skip_round">Skip this round</button></div>` : ''}</section>${leaderboard(s)}`;
   }
   function percentBar(s,seat) {
@@ -194,10 +197,10 @@
   }
   function gradingPhase(s) {
     const common = `${phaseHead(s)}${scoreboard(s)}${question(s)}${answerCards(s)}`;
-    if (s.role !== 'host') return `${common}<section class="panel waiting inner-space"><div class="wait-icon">⚖️</div><h2>Our host is grading the answers!</h2><p>Audience voting has ended. The accuracy bonuses will be revealed soon.</p></section>`;
+    if (s.role !== 'host') return `${common}<section class="panel waiting inner-space"><div class="wait-icon">⚖️</div><h2>Finalizing round results…</h2><p>Results will be revealed shortly.</p></section>`;
     return `${common}<div class="layout-two inner-space">${percentBar(s,'A')}${percentBar(s,'B')}</div>
-    <section class="panel inner-space"><div class="upper-actions"><div><h2 class="section-head">Host: award accuracy points</h2><p class="subtle small">Vote points are automatic: each vote is worth 100 points.</p></div><span class="tag">${fmt(s.votes_cast)} TOTAL VOTES</span></div>
-    <div class="grade-controls">${['A','B'].map(seat=>`<div class="grade-panel ${seat.toLowerCase()}"><label for="grade${seat}">PLAYER ${seat} · ${h(s.players[seat].name)}</label><select id="grade${seat}" class="field" data-grade="${seat}"><option value="" ${grades[seat]===null?'selected':''}>Choose accuracy grade…</option><option value="500" ${grades[seat]===500?'selected':''}>Fully correct · +500</option><option value="250" ${grades[seat]===250?'selected':''}>Partially correct · +250</option><option value="0" ${grades[seat]===0?'selected':''}>Incorrect · +0</option></select></div>`).join('')}</div>
+    <section class="panel inner-space"><div class="upper-actions"><div><h2 class="section-head">Host: award accuracy points</h2><p class="subtle small">Voting awards a maximum of 100 points total, split by the vote percentages.</p></div><span class="tag">${fmt(s.votes_cast)} TOTAL VOTES</span></div>
+    <div class="grade-controls">${['A','B'].map(seat=>`<div class="grade-panel ${seat.toLowerCase()}"><label for="grade${seat}">PLAYER ${seat} · ${h(s.players[seat].name)}</label><select id="grade${seat}" class="field" data-grade="${seat}"><option value="" ${grades[seat]===null?'selected':''}>Choose accuracy grade…</option><option value="300" ${grades[seat]===300?'selected':''}>Fully correct · +300</option><option value="150" ${grades[seat]===150?'selected':''}>Partially correct · +150</option><option value="0" ${grades[seat]===0?'selected':''}>Incorrect · +0</option></select></div>`).join('')}</div>
     <div class="host-notes"><div class="section-label">🔒 PRIVATE HOST ANSWER GUIDE</div><p>${h(s.host_note || 'Review the main economics concept and assign the accuracy points.')}</p></div>
     <div class="toolbar"><button class="btn btn-primary" data-action="publish" ${grades.A===null || grades.B===null ? 'disabled' : ''}>Publish points & reveal results →</button></div></section>`;
   }
@@ -217,13 +220,23 @@
     }).join('')}</div>`;
     return `${phaseHead(s)}${scoreboard(s)}${details}${s.next_pair ? `<div class="next-pair">UP NEXT · ${h(s.next_pair.A)} vs. ${h(s.next_pair.B)}</div>` : ''}${leaderboard(s)}${s.role === 'host' ? `<div class="toolbar"><button class="btn btn-primary" data-action="next">${s.round >= s.rounds ? 'See final leaderboard 🏆' : 'Next contestants & question →'}</button></div>` : `<section class="panel waiting inner-space"><p>Waiting for the host to continue.</p></section>`}`;
   }
+  function tieDecision(s) {
+    const banner = `<section class="panel waiting inner-space"><span class="tag is-live">🏆 FINAL TIEBREAKER</span><h1 class="winner winner-gradient">THE VOTES ARE IN!</h1><p class="subtle">Calculating final results...</p></section>`;
+    if (s.role !== 'host') return `${phaseHead(s)}${question(s)}${answerCards(s)}${banner}`;
+    return `${phaseHead(s)}${question(s)}${answerCards(s)}<div class="layout-two inner-space">${percentBar(s,'A')}${percentBar(s,'B')}</div>
+      <section class="panel inner-space"><h2>🔒 Private host decision</h2><p class="subtle">Review the answers, audience votes and grading guide. Select exactly one champion; votes do not automatically determine the winner.</p>
+      <div class="host-notes"><strong>Economics grading guide</strong><p>${h(s.host_note)}</p></div>
+      <div class="grade-controls">${['A','B'].map(seat=>`<label class="grade-panel"><input type="radio" name="champion" value="${seat}" ${championChoice===seat?'checked':''}> ${h(s.private_pair?.[seat] || s.players[seat].name)} · Answer ${seat}</label>`).join('')}</div>
+      <button class="btn btn-primary" data-action="choose_champion" ${championChoice?'':'disabled'}>Reveal the champion 🏆</button></section>`;
+  }
   function endPhase(s) {
     const top = s.contestants[0]?.score ?? 0;
     const winners = s.contestants.filter(p=>p.score===top);
-    const winner = winners.length>1 ? 'IT’S A TIE!' : `${h(winners[0]?.name || 'THE CLASS')} IS THE CHAMPION!`;
+    const winner = s.champion ? `${h(s.champion.name)} IS THE CHAMPION!` : winners.length>1 ? 'IT’S A TIE!' : `${h(winners[0]?.name || 'THE CLASS')} IS THE CHAMPION!`;
+    if (s.tiebreak) return `<div class="result-banner"><span class="tag is-live">🏆 FINAL CHAMPION</span><div class="result-confetti">✦ 🎉 🏆 🎉 ✦</div><h1 class="winner winner-gradient">${winner}</h1><p class="subtle">ECONOMICS SHOWDOWN CHAMPION!</p></div>${leaderboard(s)}${s.role==='host'?'<div class="toolbar"><button class="btn btn-primary" data-action="reset">Play again ↻</button></div>':''}`;
     return `<div class="result-banner"><span class="tag is-live">🏆 GAME COMPLETE</span><div class="result-confetti inner-space">✦ 🏆 ✦</div><h1 class="winner winner-gradient">${winner}</h1><p class="subtle">${s.rounds} economics rounds · ${s.contestant_count} contestants · everyone got a turn.</p></div>${leaderboard(s)}
     <section class="panel inner-space"><h2 class="section-head">Round-by-round recap</h2><div style="overflow-x:auto"><table class="history-table"><thead><tr><th>Round</th><th>Question</th><th>Answer A</th><th>Answer B</th></tr></thead><tbody>${s.history.map(r=>`<tr><td>${r.round}</td><td>${h(r.prompt)}</td><td>${h(r.score.A.name)} +${fmt(r.score.A.round_total)}</td><td>${h(r.score.B.name)} +${fmt(r.score.B.round_total)}</td></tr>`).join('')}</tbody></table></div>
-    ${s.role==='host' ? `<div class="toolbar"><button data-action="reset" class="btn btn-primary">Play again ↻</button></div>` : ''}</section>`;
+    ${s.role==='host' ? `<div class="toolbar">${winners.length===2?'<button data-action="start_tiebreak" class="btn btn-pink">🏆 Start tiebreaker</button>':''}<button data-action="reset" class="btn btn-primary">Play again ↻</button></div>` : ''}</section>`;
   }
   function footer() {return `<p class="footer-note">Economics Showdown · Built for live classroom play · Host decides when rounds advance.</p>`;}
   function render() {
@@ -234,6 +247,7 @@
       case 'answering':body=answerPhase(state);break;
       case 'voting':body=votePhase(state);break;
       case 'grading':body=gradingPhase(state);break;
+      case 'decision':body=tieDecision(state);break;
       case 'results':body=resultPhase(state);break;
       case 'ended':body=endPhase(state);break;
       default: body='<div class="screen-msg">Loading game…</div>';
@@ -249,7 +263,7 @@
     e.preventDefault();
     if (e.target.id === 'joinForm') {
       const role = document.querySelector('input[name="role"]:checked')?.value || 'audience';
-      await command('join',{room:document.getElementById('roomInput').value.trim().toUpperCase(),name:document.getElementById('nameInput').value.trim(),role});
+      await command('join',{room:document.getElementById('roomInput').value.trim().toUpperCase(),name:document.getElementById('nameInput').value.trim() || 'Presentation',role,password:document.getElementById('joinPassword').value});
     }
     if (e.target.id === 'answerForm') {
       await command('answer',{answer:answerDraft});
@@ -266,6 +280,7 @@
     }
   });
   app.addEventListener('change', e => {
+    if (e.target.name === 'champion') { championChoice = e.target.value; const button = document.querySelector('[data-action=choose_champion]'); if (button) button.disabled = false; }
     if (e.target.dataset.grade) {
       const seat = e.target.dataset.grade;
       grades[seat] = e.target.value === '' ? null : Number(e.target.value);
@@ -280,7 +295,7 @@
     if (!target || target.disabled) return;
     const action = target.dataset.action;
     switch(action) {
-      case 'create': await command('create',{}, {success:'Game room created!'});break;
+      case 'create': await command('create',{password:document.getElementById('hostPassword')?.value || ''}, {success:'Game room created!'});break;
       case 'go-home':
         atHome = true; render(); break;
       case 'resume-host':
@@ -299,6 +314,8 @@
         if (confirm('Reset all scores and return to lobby? All contestants remain joined.')) await command('reset');
         break;
       case 'publish': await command('publish',{grades});break;
+      case 'start_tiebreak': championChoice=''; await command('start_tiebreak'); break;
+      case 'choose_champion': if (championChoice && confirm('Reveal your selected champion to everyone?')) await command('choose_champion',{choice:championChoice}); break;
       case 'remove-contestant':
         if (confirm('Remove this contestant from the lobby?')) await command('remove_contestant',{player_id:target.dataset.playerId});
         break;
